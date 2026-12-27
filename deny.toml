@@ -8,6 +8,7 @@ all-features = false
 [advisories]
 ignore = [
   { id = "RUSTSEC-2024-0449", reason = "unmaintained, not a vulnerability: unsafe-libyaml 0.2.11 reaches the graph only through dekopon-core's serde_yaml_ng 0.10; removable with dekopon#542" },
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono 0.4.46 via turso_core and turso_ext at b4aad334, remove when the pinned engine drops it" },
 ]
 
 [licenses]
@@ -53,3 +54,7 @@ allow-workspace = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+  "https://github.com/dekopon-agents/dekopon-provider-turso-sql",
+  "https://github.com/dekopon-agents/turso",
+]

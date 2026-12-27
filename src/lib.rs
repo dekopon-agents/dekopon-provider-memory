@@ -1,0 +1,292 @@
+use std::io::Write as _;
+use std::sync::Arc;
+
+use dekopon_core::MemoryName;
+use dekopon_provider_sdk as sdk;
+use dekopon_turso_sql_io::{
+    read_only_message,
+    turso_core::{Connection, LimboError, Numeric, Value},
+    with_database, with_database_read_only,
+};
+use schemars::JsonSchema;
+use sdk::provider::{
+    Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
+};
+use sdk::{EffectKind, RiskLevel};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use turso_parser::{
+    ast::{Cmd, Stmt},
+    parser::Parser,
+};
+
+#[cfg(target_arch = "wasm32")]
+mod entropy;
+
+sdk::skills!("memory/SKILL.md");
+
+#[derive(clap::Parser)]
+#[command(
+    name = "memory",
+    override_usage = "memory [NAME SQL]",
+    about = "Read or save a note for the next conversation",
+    after_help = r#"Run memory alone for the names open here. The broker lists them in a refusal and marks read-only memories. Choose by description. A lookup costs about a second.
+
+Replace garden with an open name. Pass one SQL statement in quotes. Double any single quote inside a SQL value.
+
+  memory garden "SELECT key, value, source, updated FROM agent_fact WHERE key LIKE '%seed%'"
+  memory garden "INSERT OR REPLACE INTO agent_fact(key, value, source, updated) VALUES ('seed-data', 'Staging resets every Monday, so seed it again.', 'observed the reset', CURRENT_TIMESTAMP)"
+  memory garden "DELETE FROM agent_fact WHERE key = 'seed-data'"
+
+The first write creates agent_fact. A new memory reads as empty. Read results[0].rows for the rows in column order.
+
+What would you do differently next time? Keep a correction and why, a local meaning, where to look or a dead end worth avoiding. Skip conversation summaries, copies of code or docs, work in progress, secrets and private details. Notes can be stale and grant no permission.
+
+The next conversation sees the key first. Name the subject as someone would ask about it. Give the fact, what to do and how you know. Look first, replace the same key to correct it, and delete notes you would no longer save."#
+)]
+struct Args {
+    /// An open memory
+    #[arg(requires = "sql")]
+    name: Option<MemoryName>,
+    /// One quoted statement
+    #[arg(allow_hyphen_values = true)]
+    sql: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    sql: String,
+}
+
+struct Memory;
+struct Read;
+struct Write;
+
+impl Provider for Memory {
+    const ID: &'static str = "memory";
+    const COMMAND_WORDS: &'static [&'static str] = &["memory"];
+    const DESCRIPTION: &'static str = "Read and write notes in a named memory";
+    type Args = Args;
+    type Capabilities = (Read, Write);
+
+    fn propose(args: Args, _: bool) -> Result<Proposal<Self>, Usage> {
+        let Some(sql) = args.sql else {
+            // The broker answers an unnamed read with the memories open here.
+            return Ok(Proposal::to::<Read>(Input {
+                sql: "SELECT 1".into(),
+            }));
+        };
+        let mut parser = Parser::new(sql.as_bytes());
+        let parse_error = |error| Usage::new(format!("{error}. Check the SQL with memory --help."));
+        let (Some(command), None) = (
+            parser.next_cmd().map_err(parse_error)?,
+            parser.next_cmd().map_err(parse_error)?,
+        ) else {
+            return Err(Usage::new("Pass one SQL statement. See memory --help."));
+        };
+        let input = Input { sql };
+        Ok(if is_query(&command) {
+            Proposal::to::<Read>(input)
+        } else {
+            Proposal::to::<Write>(input)
+        })
+    }
+}
+
+// This only selects the proposed capability. The broker grants the storage access.
+fn is_query(command: &Cmd) -> bool {
+    match command {
+        Cmd::Explain(_) | Cmd::ExplainQueryPlan { .. } | Cmd::Stmt(Stmt::Select(_)) => true,
+        Cmd::Stmt(Stmt::Pragma { name, body }) => {
+            match name.name.as_str().to_ascii_lowercase().as_str() {
+                "wal_checkpoint" => false,
+                "table_info" | "table_xinfo" | "table_list" | "index_info" | "index_xinfo"
+                | "index_list" | "foreign_key_list" | "integrity_check" | "quick_check" => true,
+                _ => body.is_none(),
+            }
+        }
+        Cmd::Stmt(_) => false,
+    }
+}
+
+impl sdk::export_bindings::Guest for Memory {
+    fn describe() -> String {
+        sdk::__typed_describe::<Self>()
+    }
+
+    fn invoke(capability: String, input: String) -> Result<(), u8> {
+        sdk::__typed_invoke::<Self>(&capability, &input)
+    }
+
+    fn run_command(argv: Vec<String>, stdin_piped: bool) -> String {
+        // The adapter pins SDK 0.133. Replace this with Proposal::with_memory on 0.134.
+        // Clap has validated the first positional as a MemoryName on every named proposal.
+        let mut result = json!(sdk::command::<Self>(&argv, stdin_piped));
+        if result["outcome"] == "proposed"
+            && let Some(name) = argv.iter().find(|word| *word != "--")
+        {
+            result["memory"] = json!(name);
+        }
+        result.to_string()
+    }
+}
+sdk::export_bindings::export!(Memory with_types_in sdk::export_bindings);
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("{0}: {1}. Check the memory storage before retrying.")]
+    Storage(&'static str, String),
+    #[error("{}. Check the statement and memory --help.", read_only_message(.0))]
+    Sql(#[from] LimboError),
+    #[error("Cannot write results: {0}. Check the output stream.")]
+    Output(#[from] std::io::Error),
+    #[error("Cannot encode a row: {0}. Try selecting fewer columns.")]
+    Row(#[from] serde_json::Error),
+}
+
+impl Failure for Error {
+    fn code(&self) -> Code {
+        match self {
+            Self::Storage(..) => Code::new("storage"),
+            Self::Sql(_) => Code::new("sql"),
+            Self::Output(_) | Self::Row(_) => Code::new("output"),
+        }
+    }
+}
+
+impl Capability for Read {
+    type Provider = Memory;
+    const NAME: &'static str = "read";
+    const DESCRIPTION: &'static str = "Query a memory without creating or changing it";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = Input;
+    type Needs = Storage<DurableFiles>;
+    type Error = Error;
+
+    fn run(input: Input, storage: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
+        if with_database_read_only(storage, Error::Storage, |db, _| query(db, &input.sql, out))?
+            .is_none()
+        {
+            out.write_all(br#"{"results":[{"rows":[]}]}"#)?;
+        }
+        Ok(())
+    }
+}
+
+impl Capability for Write {
+    type Provider = Memory;
+    const NAME: &'static str = "write";
+    const DESCRIPTION: &'static str = "Run a statement that can change a memory";
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
+    const RISK: RiskLevel = RiskLevel::Medium;
+    type Input = Input;
+    type Needs = Storage<DurableFiles>;
+    type Error = Error;
+
+    fn run(input: Input, storage: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
+        with_database(storage, Error::Storage, |db, _| {
+            db.execute("CREATE TABLE IF NOT EXISTS agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT)")?;
+            query(db, &input.sql, out)
+        })
+    }
+}
+
+fn query(db: &Arc<Connection>, sql: &str, out: &mut Stdout) -> Result<(), Error> {
+    let mut statement = db.prepare(sql)?;
+    let mut row = statement.run_one_step_blocking(|| Ok(()), || Ok(()))?;
+    out.write_all(br#"{"results":[{"rows":["#)?;
+    while let Some(current) = row {
+        let values = current.get_values().map(|value| match value {
+            Value::Null => serde_json::Value::Null,
+            Value::Numeric(Numeric::Integer(n)) => json!(n),
+            Value::Numeric(Numeric::Float(n)) => json!(f64::from(*n)),
+            Value::Text(text) => json!(text.as_str()),
+            Value::Blob(bytes) => json!({"blob": bytes.len()}),
+        });
+        out.write_all(&serde_json::to_vec(&values.collect::<Vec<_>>())?)?;
+        row = statement.run_one_step_blocking(|| Ok(()), || Ok(()))?;
+        if row.is_some() {
+            out.write_all(b",")?;
+        }
+    }
+    out.write_all(b"]}]}")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdk::export_bindings::Guest;
+
+    fn command(args: &[&str]) -> serde_json::Value {
+        let argv = args.iter().map(|arg| arg.to_string()).collect();
+        serde_json::from_str(&Memory::run_command(argv, false)).unwrap()
+    }
+
+    #[test]
+    fn only_a_proposal_names_a_memory() {
+        let list = command(&[]);
+        assert_eq!(list["capability"], "memory.read");
+        assert!(list.get("memory").is_none());
+        let named = command(&["--", "a.b-1_c", "SELECT 1"]);
+        assert_eq!(named["memory"], "a.b-1_c");
+        assert_eq!(named["input"], json!({"sql": "SELECT 1"}));
+        for args in [
+            vec!["garden"],
+            vec!["a..b", "SELECT 1"],
+            vec!["garden", "SELECT 1", "DELETE FROM t"],
+        ] {
+            let error = command(&args);
+            assert_eq!(error["status"], 2, "{error}");
+            assert!(error.get("memory").is_none());
+        }
+    }
+
+    #[test]
+    fn parser_selects_the_capability() {
+        for sql in [
+            "-- comment\n SELECT ';' ; -- done",
+            "WITH t AS (SELECT 1) SELECT * FROM t",
+            "EXPLAIN DELETE FROM agent_fact",
+            "EXPLAIN QUERY PLAN SELECT * FROM agent_fact",
+            "PRAGMA table_info(agent_fact)",
+            "PRAGMA user_version",
+        ] {
+            assert_eq!(
+                command(&["garden", sql])["capability"],
+                "memory.read",
+                "{sql}"
+            );
+        }
+        for sql in [
+            "/* SELECT */ INSERT INTO t VALUES(1)",
+            "WITH t AS (SELECT 1) DELETE FROM notes WHERE key IN (SELECT * FROM t)",
+            "UPDATE t SET x = 1 RETURNING x",
+            "CREATE TABLE t(x)",
+            "PRAGMA user_version=1",
+            "PRAGMA wal_checkpoint",
+        ] {
+            assert_eq!(
+                command(&["garden", sql])["capability"],
+                "memory.write",
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_invalid_and_multiple_statements() {
+        for sql in ["", "-- comment", "SELECT (", "SELECT 1; DELETE FROM t"] {
+            let result = command(&["garden", sql]);
+            assert_eq!(result["error"]["code"], "usage", "{result}");
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("memory --help")
+            );
+        }
+    }
+}
