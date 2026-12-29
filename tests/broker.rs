@@ -271,8 +271,8 @@ async fn named_memories() {
 }
 
 async fn write_failures(broker: &Broker) {
-    // The archive is full. One new overflow page fits in the log, but not in the file.
-    let sql = "INSERT INTO agent_fact(key, value) VALUES ('extra', zeroblob(4096)) RETURNING key";
+    // Several overflow pages fit in the log, but the full archive refuses the checkpoint.
+    let sql = "INSERT INTO agent_fact(key, value) VALUES ('extra', zeroblob(20000)) RETURNING key";
     let request = proposal(broker, "editor", &["archive", sql]).await;
     let (result, stdout) = invoke(broker, "editor", request).await;
     assert_eq!(result.outcome, InvocationOutcome::Failed, "{result:?}");
@@ -287,7 +287,7 @@ async fn write_failures(broker: &Broker) {
     let read = "SELECT length(value) FROM agent_fact WHERE key = 'extra'";
     assert_eq!(
         run(broker, "editor", &["archive", read]).await,
-        r#"{"results":[{"rows":[[4096]]}]}"#
+        r#"{"results":[{"rows":[[20000]]}]}"#
     );
 
     // Closing still fails after the rollback, but BEGIN saved nothing.

@@ -1162,7 +1162,7 @@ dependencies = [
 [[package]]
 name = "dekopon-turso-sql-io"
 version = "0.7.0"
-source = "git+https://github.com/dekopon-agents/dekopon-provider-turso-sql?rev=f79421809f4df3dbb55082bf34970469b739db57#f79421809f4df3dbb55082bf34970469b739db57"
+source = "git+https://github.com/dekopon-agents/dekopon-provider-turso-sql?rev=e7744e7e12936f67bad11559c68d186ceb6f5ca0#e7744e7e12936f67bad11559c68d186ceb6f5ca0"
 dependencies = [
  "dekopon-provider-sdk 0.133.0",
  "turso_core",

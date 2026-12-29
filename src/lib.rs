@@ -221,7 +221,12 @@ impl WriteState {
         let result = match (self, result) {
             (Self::Pending, result) => return result,
             (Self::Committed, Err(Error::Storage("checkpoint", detail))) => {
-                Err(Error::Saved(detail))
+                // The adapter wraps the cause in advice for a batch of statements.
+                let cause = detail
+                    .strip_prefix("every statement ran and its changes are saved, but closing the database failed (")
+                    .and_then(|cause| cause.strip_suffix("); sending them again would do them twice"))
+                    .unwrap_or(&detail);
+                Err(Error::Saved(cause.to_owned()))
             }
             (Self::Open, Err(Error::Storage("open-transaction", _))) => Err(Error::OpenTransaction),
             (_, result) => result,
@@ -261,6 +266,26 @@ fn query(db: &Arc<Connection>, sql: &str, out: &mut Stdout) -> Result<(), Error>
 mod tests {
     use super::*;
     use sdk::export_bindings::Guest;
+
+    #[test]
+    fn busy_checkpoint_warns_once_for_one_statement() {
+        let detail = "every statement ran and its changes are saved, but closing the database failed (PRAGMA wal_checkpoint(TRUNCATE) returned busy); sending them again would do them twice";
+        let mut out = br#"{"results":[{"rows":[]}]"#.to_vec();
+        let error = WriteState::Committed
+            .finish(Err(Error::Storage("checkpoint", detail.into())), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the statement ran and its changes are saved, but closing the database failed (PRAGMA wal_checkpoint(TRUNCATE) returned busy); sending it again would do it twice"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            json!({
+                "results": [{"rows": []}],
+                "saved": "The statement ran and its changes are saved. Sending it again would do it twice."
+            })
+        );
+    }
 
     #[test]
     fn storage_failures_distinguish_committed_changes() {
