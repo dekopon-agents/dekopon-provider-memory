@@ -12,7 +12,9 @@ Choose a name from the turn's memory list. Bare `memory` asks the broker for
 that list again. It comes back in a denial with a nonzero exit. The broker
 marks read-only memories and omits descriptions when the list is long.
 
-Pass one quoted statement per call. The first write creates
+Pass one quoted statement or pipe one UTF-8 statement of up to 1 MiB to
+`memory NAME -`. Piping requires `memory.write` even for queries.
+The first write creates
 `agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT)`
 if missing. An unwritten memory returns empty rows without creating a database.
 Each successful call returns one JSON result with rows in `results[0].rows`.
@@ -28,8 +30,9 @@ and scope `memory`.
 | `memory.read` | Read-only | Low | Read-only |
 | `memory.write` | Local write | Medium | Read-write |
 
-Turso's parser picks the capability. The broker chooses the database and
-enforces the grant. The embedded `memory` skill explains which notes to keep.
+For quoted SQL, Turso's parser picks the capability. The broker chooses the
+database and enforces the grant. The embedded `memory` skill explains which
+notes to keep.
 
 ## Build and test
 
