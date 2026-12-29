@@ -267,6 +267,43 @@ async fn named_memories() {
 
     let broker = start(&root).await;
     read_only_grant(&broker, &root).await;
+    write_failures(&broker).await;
+}
+
+async fn write_failures(broker: &Broker) {
+    // The archive is full. One new overflow page fits in the log, but not in the file.
+    let sql = "INSERT INTO agent_fact(key, value) VALUES ('extra', zeroblob(4096)) RETURNING key";
+    let request = proposal(broker, "editor", &["archive", sql]).await;
+    let (result, stdout) = invoke(broker, "editor", request).await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed, "{result:?}");
+    assert_eq!(result.error.as_deref(), Some("storage-quota"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        json!({
+            "results": [{"rows": [["extra"]]}],
+            "saved": "The statement ran and its changes are saved. Sending it again would do it twice."
+        })
+    );
+    let read = "SELECT length(value) FROM agent_fact WHERE key = 'extra'";
+    assert_eq!(
+        run(broker, "editor", &["archive", read]).await,
+        r#"{"results":[{"rows":[[4096]]}]}"#
+    );
+
+    // Closing still fails after the rollback, but BEGIN saved nothing.
+    let request = proposal(broker, "editor", &["archive", "BEGIN"]).await;
+    let (result, stdout) = invoke(broker, "editor", request).await;
+    assert_eq!(result.error.as_deref(), Some("storage-quota"));
+    assert_eq!(stdout, EMPTY);
+
+    let request = proposal(broker, "editor", &["garden", "BEGIN"]).await;
+    let (result, stdout) = invoke(broker, "editor", request).await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert_eq!(stdout, EMPTY);
+    assert_eq!(
+        result.detail.unwrap().message,
+        "Each memory command is one statement on its own, so a transaction can't span commands. Nothing was saved. Send each change without BEGIN.\n"
+    );
 }
 
 async fn gateway_queries(broker: &Broker, root: &Path) {
@@ -446,13 +483,22 @@ fn seed_archive(root: &Path) {
     )
     .unwrap();
     let connection = db.connect().unwrap();
+    // Four pages for the schema, tables and index. Each overflow page uses four bytes
+    // to point to the next, leaving 4092 bytes of data on each of the remaining pages.
     connection
         .execute(
-            "CREATE TABLE agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT);
+            "PRAGMA page_size = 4096;
+        CREATE TABLE agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT);
         INSERT INTO agent_fact VALUES ('old', 'blue', 'chart', '2020-01-01');
+        CREATE TABLE padding(data);
+        INSERT INTO padding VALUES (zeroblob((4096 - 4) * (4096 - 4)));
         PRAGMA wal_checkpoint(TRUNCATE)",
         )
         .unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        StorageLimits::default().max_file_bytes
+    );
     let storage = StorageHost::open(root, StorageLimits::default()).unwrap();
     let grant = storage
         .grant(StorageGrantRequest::new(
