@@ -1,7 +1,7 @@
 //! Exercise the released broker, including its command decoder, Cedar and durable files.
 use std::{
     fs,
-    io::Read,
+    io::Write,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::Arc,
@@ -162,16 +162,24 @@ async fn start(root: &Path) -> Broker {
     .unwrap()
 }
 
-async fn command(broker: &Broker, who: &str, args: &[&str]) -> CommandRunOutcome {
+async fn command(
+    broker: &Broker,
+    who: &str,
+    args: &[&str],
+    stdin_piped: bool,
+) -> CommandRunOutcome {
     let argv = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     broker
-        .run_command(&context(who), None, None, "memory", &argv, false)
+        .run_command(&context(who), None, None, "memory", &argv, stdin_piped)
         .await
         .unwrap()
 }
 
 async fn proposal(broker: &Broker, who: &str, args: &[&str]) -> InvocationRequest {
-    let outcome = command(broker, who, args).await;
+    request(args, command(broker, who, args, false).await)
+}
+
+fn request(args: &[&str], outcome: CommandRunOutcome) -> InvocationRequest {
     let CommandRunOutcome::Proposed {
         capability,
         memory,
@@ -197,10 +205,10 @@ async fn proposal(broker: &Broker, who: &str, args: &[&str]) -> InvocationReques
     }
 }
 
-fn output(writer: UnixStream) -> AssetInputs {
+fn streams(writer: UnixStream, stdin: Option<UnixStream>) -> AssetInputs {
     AssetInputs {
         streams: Some(Streams {
-            stdin: None,
+            stdin: stdin.map(Into::into),
             stdout: writer.into(),
         }),
         ..Default::default()
@@ -212,15 +220,37 @@ async fn invoke(
     who: &str,
     request: InvocationRequest,
 ) -> (InvocationResult, String) {
-    let (writer, mut reader) = UnixStream::pair().unwrap();
-    let assets = output(writer);
+    invoke_with_stdin(broker, who, request, None).await
+}
+
+async fn invoke_with_stdin(
+    broker: &Broker,
+    who: &str,
+    request: InvocationRequest,
+    stdin: Option<UnixStream>,
+) -> (InvocationResult, String) {
+    let (writer, reader) = UnixStream::pair().unwrap();
+    let assets = streams(writer, stdin);
+    let stdout = tokio::task::spawn_blocking(move || std::io::read_to_string(reader).unwrap());
     let call = broker
         .invoke(&context(who), None, None, request, assets)
         .await
         .unwrap();
-    let mut stdout = String::new();
-    reader.read_to_string(&mut stdout).unwrap();
-    (call.result, stdout)
+    (call.result, stdout.await.unwrap())
+}
+
+async fn pipe(broker: &Broker, who: &str, arg: &str, sql: &str) -> (InvocationResult, String) {
+    let args = ["garden", arg];
+    let request = request(&args, command(broker, who, &args, true).await);
+    let (stdin, mut writer) = UnixStream::pair().unwrap();
+    let sql = sql.to_owned();
+    let feed = tokio::task::spawn_blocking(move || writer.write_all(sql.as_bytes()));
+    let response = invoke_with_stdin(broker, who, request, Some(stdin)).await;
+    if let Err(error) = feed.await.unwrap() {
+        // A denial or an explicit SQL argument can close stdin without reading it.
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    response
 }
 
 async fn run(broker: &Broker, who: &str, args: &[&str]) -> String {
@@ -267,7 +297,47 @@ async fn named_memories() {
 
     let broker = start(&root).await;
     read_only_grant(&broker, &root).await;
+    piped_statements(&broker).await;
     write_failures(&broker).await;
+}
+
+async fn piped_statements(broker: &Broker) {
+    let (result, stdout) = pipe(broker, "reader", "-", "SELECT 1").await;
+    assert_eq!(result.outcome, InvocationOutcome::Denied);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        result.detail.unwrap().message,
+        "memory.write can't open a memory named garden here. Open here:\n- garden (read-only): Planting notes"
+    );
+
+    let (result, stdout) = pipe(broker, "reader", "SELECT 1", "SELECT 2").await;
+    assert_eq!(result.outcome, InvocationOutcome::Succeeded);
+    assert_eq!(stdout, r#"{"results":[{"rows":[[1]]}]}"#);
+    let mut query = String::from("SELECT 1");
+    query.extend(std::iter::repeat_n(' ', 1024 * 1024 - query.len()));
+    let (result, rows) = pipe(broker, "editor", "-", &query).await;
+    assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+    assert_eq!(rows, stdout);
+    query.push(' ');
+    let (result, rows) = pipe(broker, "editor", "-", &query).await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed, "{result:?}");
+    assert!(result.detail.unwrap().message.contains("exceeds 1 MiB"));
+    assert!(rows.is_empty());
+
+    let value = format!("'quoted'\n{}\n\"end\"", "x".repeat(100_000));
+    let sql = format!(
+        "INSERT INTO agent_fact(key, value) VALUES ('script', '{}')",
+        value.replace('\'', "''")
+    );
+    let (result, stdout) = pipe(broker, "editor", "-", &sql).await;
+    assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+    assert_eq!(stdout, EMPTY);
+    let read = "SELECT value FROM agent_fact WHERE key = 'script'";
+    let stdout = run(broker, "reader", &["garden", read]).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        json!({"results":[{"rows":[[value]]}]})
+    );
 }
 
 async fn write_failures(broker: &Broker) {
@@ -298,6 +368,13 @@ async fn write_failures(broker: &Broker) {
 
     let request = proposal(broker, "editor", &["garden", "BEGIN"]).await;
     let (result, stdout) = invoke(broker, "editor", request).await;
+    let (piped, rows) = pipe(broker, "editor", "-", "BEGIN").await;
+    assert_eq!(piped.outcome, result.outcome);
+    assert_eq!(
+        piped.detail.as_ref().unwrap().message,
+        result.detail.as_ref().unwrap().message
+    );
+    assert_eq!(rows, stdout);
     assert_eq!(result.outcome, InvocationOutcome::Failed);
     assert_eq!(stdout, EMPTY);
     assert_eq!(
@@ -313,6 +390,25 @@ async fn gateway_queries(broker: &Broker, root: &Path) {
         denied(broker, "editor", &[]).await,
         "memory.read needs the name of a memory. Open here:\n- archive: Earlier notes\n- garden: Planting notes\n- guide (read-only): Growing tips"
     );
+    for (sql, message) in [
+        (
+            " \n",
+            "No SQL was piped in. Pipe one statement to `memory NAME -`.",
+        ),
+        (
+            &format!("{INSERT}; SELECT 1"),
+            "Pass one SQL statement. See memory --help.",
+        ),
+    ] {
+        let (result, stdout) = pipe(broker, "editor", "-", sql).await;
+        assert_eq!(result.outcome, InvocationOutcome::Failed, "{result:?}");
+        assert_eq!(result.exit_status.unwrap().get(), 2);
+        assert_eq!(result.detail.unwrap().message.trim_end(), message);
+        assert!(stdout.is_empty());
+    }
+    let (result, stdout) = pipe(broker, "editor", "-", "SELECT 1").await;
+    assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+    assert_eq!(stdout, EMPTY);
     assert_eq!(run(broker, "editor", &["garden", TABLE]).await, EMPTY);
     assert!(
         stored_files(root) == before,
@@ -372,7 +468,7 @@ async fn existing_notes(broker: &Broker) {
 }
 
 async fn help_and_usage(broker: &Broker) {
-    let help = command(broker, "editor", &["--help"]).await;
+    let help = command(broker, "editor", &["--help"], false).await;
     let CommandRunOutcome::Rendered {
         stdout, status: 0, ..
     } = help
@@ -380,6 +476,11 @@ async fn help_and_usage(broker: &Broker) {
         panic!("{help:?}")
     };
     assert!(stdout.len() < 2048);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains("memory garden -") && line.contains("memory.write"))
+    );
     assert!(stdout.contains("memory alone"));
     assert!(stdout.contains("What would you do differently"));
     let examples = stdout
@@ -394,7 +495,7 @@ async fn help_and_usage(broker: &Broker) {
     for sql in examples {
         assert_eq!(run(broker, "editor", &["garden", sql]).await, EMPTY);
     }
-    let invalid = command(broker, "editor", &["bad name", TABLE]).await;
+    let invalid = command(broker, "editor", &["bad name", TABLE], false).await;
     let CommandRunOutcome::Rendered {
         status: 2, stderr, ..
     } = invalid
@@ -447,7 +548,7 @@ async fn read_only_grant(broker: &Broker, root: &Path) {
     let request = proposal(broker, "reader", &["garden", KEYS]).await;
     let (writer, reader) = UnixStream::pair().unwrap();
     drop(reader);
-    let assets = output(writer);
+    let assets = streams(writer, None);
     let closed = broker
         .invoke(&context("reader"), None, None, request, assets)
         .await

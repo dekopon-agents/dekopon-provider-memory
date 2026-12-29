@@ -1,4 +1,4 @@
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 
 use dekopon_core::MemoryName;
@@ -25,6 +25,9 @@ mod entropy;
 
 sdk::skills!("memory/SKILL.md");
 
+const MAX_STDIN_BYTES: u64 = 1024 * 1024;
+const EMPTY_PIPE: &str = "No SQL was piped in. Pipe one statement to `memory NAME -`.";
+
 #[derive(clap::Parser)]
 #[command(
     name = "memory",
@@ -32,11 +35,12 @@ sdk::skills!("memory/SKILL.md");
     about = "Read or save a note for the next conversation",
     after_help = r#"Run memory alone for the names open here. The broker lists them in a refusal and marks read-only memories. Choose by description. A lookup costs about a second.
 
-Replace garden with an open name. Pass one SQL statement in quotes. Double any single quote inside a SQL value.
+Replace garden with an open name. Quote one SQL statement or pipe it in. Double any single quote inside a SQL value.
 
   memory garden "SELECT key, value, source, updated FROM agent_fact WHERE key LIKE '%seed%'"
   memory garden "INSERT OR REPLACE INTO agent_fact(key, value, source, updated) VALUES ('seed-data', 'Staging resets every Monday, so seed it again.', 'observed the reset', CURRENT_TIMESTAMP)"
   memory garden "DELETE FROM agent_fact WHERE key = 'seed-data'"
+  printf 'SELECT 1' | memory garden -  # Up to 1 MiB. Requires memory.write even for queries.
 
 The first write creates agent_fact. A new memory reads as empty. Read results[0].rows for the rows in column order.
 
@@ -48,15 +52,23 @@ struct Args {
     /// An open memory
     #[arg(requires = "sql")]
     name: Option<MemoryName>,
-    /// One quoted statement
+    /// One quoted statement or - for stdin (requires memory.write)
     #[arg(allow_hyphen_values = true)]
     sql: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    sql: String,
+struct Input<S = String> {
+    sql: S,
+}
+
+// Only memory.write accepts an explicit null in place of the SQL string.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum WriteSql {
+    Argument(String),
+    Stdin,
 }
 
 struct Memory;
@@ -70,33 +82,39 @@ impl Provider for Memory {
     type Args = Args;
     type Capabilities = (Read, Write);
 
-    fn propose(args: Args, _: bool) -> Result<Proposal<Self>, Usage> {
+    fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         let Some(sql) = args.sql else {
             // The broker answers an unnamed read with the memories open here.
             return Ok(Proposal::to::<Read>(Input {
                 sql: "SELECT 1".into(),
             }));
         };
-        let mut parser = Parser::new(sql.as_bytes());
-        let parse_error = |error| Usage::new(format!("{error}. Check the SQL with memory --help."));
-        let (Some(command), None) = (
-            parser.next_cmd().map_err(parse_error)?,
-            parser.next_cmd().map_err(parse_error)?,
-        ) else {
-            return Err(Usage::new("Pass one SQL statement. See memory --help."));
-        };
-        let input = Input { sql };
-        Ok(if is_query(&command) {
-            Proposal::to::<Read>(input)
+        let sql = if sql == "-" {
+            if !stdin_piped {
+                return Err(Usage::new(EMPTY_PIPE));
+            }
+            WriteSql::Stdin
+        } else if is_query(&sql).map_err(|error| Usage::new(error.to_string()))? {
+            return Ok(Proposal::to::<Read>(Input { sql }));
         } else {
-            Proposal::to::<Write>(input)
-        })
+            WriteSql::Argument(sql)
+        };
+        Ok(Proposal::to::<Write>(Input { sql }))
     }
 }
 
-// This only selects the proposed capability. The broker grants the storage access.
-fn is_query(command: &Cmd) -> bool {
-    match command {
+fn is_query(sql: &str) -> Result<bool, Error> {
+    let mut parser = Parser::new(sql.as_bytes());
+    let parse_error = |error| Error::Usage(format!("{error}. Check the SQL with memory --help."));
+    let (Some(command), None) = (
+        parser.next_cmd().map_err(parse_error)?,
+        parser.next_cmd().map_err(parse_error)?,
+    ) else {
+        return Err(Error::Usage(
+            "Pass one SQL statement. See memory --help.".into(),
+        ));
+    };
+    Ok(match &command {
         Cmd::Explain(_) | Cmd::ExplainQueryPlan { .. } | Cmd::Stmt(Stmt::Select(_)) => true,
         Cmd::Stmt(Stmt::Pragma { name, body }) => {
             match name.name.as_str().to_ascii_lowercase().as_str() {
@@ -107,7 +125,7 @@ fn is_query(command: &Cmd) -> bool {
             }
         }
         Cmd::Stmt(_) => false,
-    }
+    })
 }
 
 impl sdk::export_bindings::Guest for Memory {
@@ -135,6 +153,14 @@ sdk::export_bindings::export!(Memory with_types_in sdk::export_bindings);
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error("{0}")]
+    Usage(String),
+    #[error("Cannot read piped SQL: {0}. Check the input stream.")]
+    Stdin(#[source] std::io::Error),
+    #[error("Piped SQL must be UTF-8: {0}. Check the input encoding.")]
+    Encoding(#[from] std::string::FromUtf8Error),
+    #[error("Piped SQL exceeds 1 MiB. Send a shorter statement.")]
+    TooLong,
     #[error("{0}: {1}. Check the memory storage before retrying.")]
     Storage(&'static str, String),
     #[error(
@@ -156,6 +182,8 @@ enum Error {
 impl Failure for Error {
     fn code(&self) -> Code {
         match self {
+            Self::Usage(_) => Code::USAGE,
+            Self::Stdin(_) | Self::Encoding(_) | Self::TooLong => Code::INVALID_INPUT,
             Self::Storage(..) | Self::Saved(_) | Self::OpenTransaction => Code::new("storage"),
             Self::Sql(_) => Code::new("sql"),
             Self::Output(_) | Self::Row(_) => Code::new("output"),
@@ -183,21 +211,49 @@ impl Capability for Read {
     }
 }
 
+fn piped_sql(stdin: impl std::io::Read) -> Result<String, Error> {
+    let mut bytes = Vec::new();
+    stdin
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(Error::Stdin)?;
+    if bytes.len() as u64 > MAX_STDIN_BYTES {
+        return Err(Error::TooLong);
+    }
+    let sql = String::from_utf8(bytes)?;
+    if sql.trim().is_empty() {
+        return Err(Error::Usage(EMPTY_PIPE.into()));
+    }
+    Ok(sql)
+}
+
 impl Capability for Write {
     type Provider = Memory;
     const NAME: &'static str = "write";
     const DESCRIPTION: &'static str = "Run a statement that can change a memory";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Medium;
-    type Input = Input;
+    type Input = Input<WriteSql>;
     type Needs = Storage<DurableFiles>;
     type Error = Error;
 
-    fn run(input: Input, storage: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
+    fn run(input: Self::Input, storage: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
+        let sql = match input.sql {
+            WriteSql::Argument(sql) => sql,
+            WriteSql::Stdin => {
+                let stdin =
+                    sdk::provider::stdin().ok_or_else(|| Error::Usage(EMPTY_PIPE.into()))?;
+                let sql = piped_sql(stdin)?;
+                if is_query(&sql)? {
+                    return Read::run(Input { sql }, storage, out);
+                }
+                sql
+            }
+        };
         let mut state = WriteState::Pending;
         let result = with_database(storage, Error::Storage, |db, _| {
             db.execute("CREATE TABLE IF NOT EXISTS agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT)")?;
-            query(db, &input.sql, out)?;
+            query(db, &sql, out)?;
             // The adapter rolls back an open transaction before it tries to checkpoint.
             state = if db.get_auto_commit() {
                 WriteState::Committed
@@ -312,6 +368,39 @@ mod tests {
     fn command(args: &[&str]) -> serde_json::Value {
         let argv = args.iter().map(|arg| arg.to_string()).collect();
         serde_json::from_str(&Memory::run_command(argv, false)).unwrap()
+    }
+
+    #[test]
+    fn dash_requires_a_pipe_and_proposes_a_named_write() {
+        let missing = command(&["garden", "-"]);
+        assert_eq!(missing["outcome"], "failed");
+        assert_eq!(missing["error"]["code"], "usage");
+        assert_eq!(
+            missing["error"]["message"],
+            "No SQL was piped in. Pipe one statement to `memory NAME -`."
+        );
+        let proposal = Memory::run_command(vec!["garden".into(), "-".into()], true);
+        let proposal: serde_json::Value = serde_json::from_str(&proposal).unwrap();
+        assert_eq!(proposal["capability"], "memory.write");
+        assert_eq!(proposal["memory"], "garden");
+        assert_eq!(proposal["input"], json!({"sql": null}));
+        assert!(serde_json::from_value::<Input>(proposal["input"].clone()).is_err());
+        assert!(serde_json::from_value::<Input<WriteSql>>(json!({})).is_err());
+    }
+
+    #[test]
+    fn piped_sql_checks_the_byte_limit_before_utf8_and_rejects_blanks() {
+        for empty in ["", " \t\n"] {
+            let error = piped_sql(empty.as_bytes()).unwrap_err();
+            assert_eq!(error.code(), Code::USAGE);
+            assert_eq!(error.to_string(), EMPTY_PIPE);
+        }
+        let error = piped_sql(&[0xff][..]).unwrap_err();
+        assert_eq!(error.code(), Code::INVALID_INPUT);
+        assert!(error.to_string().contains("UTF-8"));
+        let mut bytes = vec![b'x'; 1024 * 1024];
+        bytes.extend_from_slice("é".as_bytes());
+        assert!(matches!(piped_sql(bytes.as_slice()), Err(Error::TooLong)));
     }
 
     #[test]
