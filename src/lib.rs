@@ -137,6 +137,14 @@ sdk::export_bindings::export!(Memory with_types_in sdk::export_bindings);
 enum Error {
     #[error("{0}: {1}. Check the memory storage before retrying.")]
     Storage(&'static str, String),
+    #[error(
+        "the statement ran and its changes are saved, but closing the database failed ({0}); sending it again would do it twice"
+    )]
+    Saved(String),
+    #[error(
+        "Each memory command is one statement on its own, so a transaction can't span commands. Nothing was saved. Send each change without BEGIN."
+    )]
+    OpenTransaction,
     #[error("{}. Check the statement and memory --help.", read_only_message(.0))]
     Sql(#[from] LimboError),
     #[error("Cannot write results: {0}. Check the output stream.")]
@@ -148,7 +156,7 @@ enum Error {
 impl Failure for Error {
     fn code(&self) -> Code {
         match self {
-            Self::Storage(..) => Code::new("storage"),
+            Self::Storage(..) | Self::Saved(_) | Self::OpenTransaction => Code::new("storage"),
             Self::Sql(_) => Code::new("sql"),
             Self::Output(_) | Self::Row(_) => Code::new("output"),
         }
@@ -166,10 +174,10 @@ impl Capability for Read {
     type Error = Error;
 
     fn run(input: Input, storage: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
-        if with_database_read_only(storage, Error::Storage, |db, _| query(db, &input.sql, out))?
-            .is_none()
+        match with_database_read_only(storage, Error::Storage, |db, _| query(db, &input.sql, out))?
         {
-            out.write_all(br#"{"results":[{"rows":[]}]}"#)?;
+            Some(()) => out.write_all(b"}")?,
+            None => out.write_all(br#"{"results":[{"rows":[]}]}"#)?,
         }
         Ok(())
     }
@@ -186,13 +194,52 @@ impl Capability for Write {
     type Error = Error;
 
     fn run(input: Input, storage: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
-        with_database(storage, Error::Storage, |db, _| {
+        let mut state = WriteState::Pending;
+        let result = with_database(storage, Error::Storage, |db, _| {
             db.execute("CREATE TABLE IF NOT EXISTS agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT)")?;
-            query(db, &input.sql, out)
-        })
+            query(db, &input.sql, out)?;
+            // The adapter rolls back an open transaction before it tries to checkpoint.
+            state = if db.get_auto_commit() {
+                WriteState::Committed
+            } else {
+                WriteState::Open
+            };
+            Ok(())
+        });
+        state.finish(result, out)
     }
 }
 
+enum WriteState {
+    Pending,
+    Open,
+    Committed,
+}
+
+impl WriteState {
+    fn finish(self, result: Result<(), Error>, out: &mut impl std::io::Write) -> Result<(), Error> {
+        let result = match (self, result) {
+            (Self::Pending, result) => return result,
+            (Self::Committed, Err(Error::Storage("checkpoint", detail))) => {
+                // The adapter wraps the cause in advice for a batch of statements.
+                let cause = detail
+                    .strip_prefix("every statement ran and its changes are saved, but closing the database failed (")
+                    .and_then(|cause| cause.strip_suffix("); sending them again would do them twice"))
+                    .unwrap_or(&detail);
+                Err(Error::Saved(cause.to_owned()))
+            }
+            (Self::Open, Err(Error::Storage("open-transaction", _))) => Err(Error::OpenTransaction),
+            (_, result) => result,
+        };
+        if matches!(result, Err(Error::Saved(_))) {
+            out.write_all(br#","saved":"The statement ran and its changes are saved. Sending it again would do it twice.""#)?;
+        }
+        out.write_all(b"}")?;
+        result
+    }
+}
+
+// Leave the outer object open so a write can report a failed checkpoint after the rows.
 fn query(db: &Arc<Connection>, sql: &str, out: &mut Stdout) -> Result<(), Error> {
     let mut statement = db.prepare(sql)?;
     let mut row = statement.run_one_step_blocking(|| Ok(()), || Ok(()))?;
@@ -211,7 +258,7 @@ fn query(db: &Arc<Connection>, sql: &str, out: &mut Stdout) -> Result<(), Error>
             out.write_all(b",")?;
         }
     }
-    out.write_all(b"]}]}")?;
+    out.write_all(b"]}]")?;
     Ok(())
 }
 
@@ -219,6 +266,48 @@ fn query(db: &Arc<Connection>, sql: &str, out: &mut Stdout) -> Result<(), Error>
 mod tests {
     use super::*;
     use sdk::export_bindings::Guest;
+
+    #[test]
+    fn busy_checkpoint_warns_once_for_one_statement() {
+        let detail = "every statement ran and its changes are saved, but closing the database failed (PRAGMA wal_checkpoint(TRUNCATE) returned busy); sending them again would do them twice";
+        let mut out = br#"{"results":[{"rows":[]}]"#.to_vec();
+        let error = WriteState::Committed
+            .finish(Err(Error::Storage("checkpoint", detail.into())), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the statement ran and its changes are saved, but closing the database failed (PRAGMA wal_checkpoint(TRUNCATE) returned busy); sending it again would do it twice"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            json!({
+                "results": [{"rows": []}],
+                "saved": "The statement ran and its changes are saved. Sending it again would do it twice."
+            })
+        );
+    }
+
+    #[test]
+    fn storage_failures_distinguish_committed_changes() {
+        let message = |state: WriteState, stage| {
+            state
+                .finish(Err(Error::Storage(stage, "detail".into())), &mut Vec::new())
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            message(WriteState::Committed, "checkpoint"),
+            "the statement ran and its changes are saved, but closing the database failed (detail); sending it again would do it twice"
+        );
+        assert_eq!(
+            message(WriteState::Pending, "open"),
+            "open: detail. Check the memory storage before retrying."
+        );
+        assert_eq!(
+            message(WriteState::Open, "checkpoint"),
+            "checkpoint: detail. Check the memory storage before retrying."
+        );
+    }
 
     fn command(args: &[&str]) -> serde_json::Value {
         let argv = args.iter().map(|arg| arg.to_string()).collect();
